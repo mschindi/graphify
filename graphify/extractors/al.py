@@ -197,17 +197,12 @@ def extract_al(path: Path) -> dict:
         elif pname == "tablerelation":
             # Value may be a conditional relation; every simple_table_relation's
             # first name is the target table.
-            def rel_walk(n):
-                if n.type == "simple_table_relation":
-                    names = _al_names_in(n, source)
+            for c in value_children:
+                for rel in _iter_type(c, "simple_table_relation"):
+                    names = _al_names_in(rel, source)
                     if names:
                         add_ref(scope_marker, "table", names[0], "references",
                                 line, context="TableRelation")
-                    return
-                for c in n.children:
-                    rel_walk(c)
-            for c in value_children:
-                rel_walk(c)
         elif pname == "runobject":
             for c in value_children:
                 sub = type_ref_of_value(c)
@@ -241,11 +236,15 @@ def extract_al(path: Path) -> dict:
         return None
 
     def _iter_type(node, type_name: str):
-        if node.type == type_name:
-            yield node
-            return
-        for c in node.children:
-            yield from _iter_type(c, type_name)
+        # Explicit stack: generated demo-data files nest expressions deeper
+        # than the default Python recursion limit.
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            if n.type == type_name:
+                yield n
+            else:
+                stack.extend(reversed(n.children))
 
     def parse_attribute(attr) -> dict | None:
         """attribute_item -> {"name", "target_kind", "target_name", "event"}."""
@@ -308,56 +307,58 @@ def extract_al(path: Path) -> dict:
                         add_ref(scope_marker, ref[0], ref[1], "uses",
                                 param.start_point[0] + 1, context="parameter")
 
-    def walk_code(node, scope_nid: str, scope_marker: list, var_map: dict,
+    def walk_code(root_node, scope_nid: str, scope_marker: list, var_map: dict,
                   obj_state: dict) -> None:
-        t = node.type
-        if t == "attribute_item":
-            return
-        if t == "qualified_enum_value":
-            return
-        if t in ("variable_declaration", "parameter"):
-            # Types already collected by collect_vars; don't double-count.
-            return
-        line = node.start_point[0] + 1
-        if t == "database_reference":
-            ref = type_ref_of_value(node)
-            if ref:
-                add_ref(scope_marker, ref[0], ref[1], "references", line,
-                        context="objectref")
-            return
-        if t in ("record_type", "object_reference_type"):
-            kind = _al_kind_of(node, source)
-            names = _al_names_in(node, source)
-            if kind and names:
-                add_ref(scope_marker, kind, names[0], "uses", line)
-            return
-        if t == "call_expression":
-            member = None
-            bare = None
-            for c in node.children:
-                if c.type == "member_expression":
-                    member = c
-                elif c.type == "identifier" and bare is None:
-                    bare = c
-                if c.type == "argument_list":
-                    walk_code(c, scope_nid, scope_marker, var_map, obj_state)
-            if member is not None:
-                parts = member.children
-                if (len(parts) >= 2
-                        and parts[0].type in ("identifier", "keyword_identifier")
-                        and parts[-1].type == "identifier"):
-                    recv = _read_text(parts[0], source).casefold()
-                    method = _read_text(parts[-1], source)
-                    target = var_map.get(recv)
-                    if target:
-                        add_ref(scope_marker, target[0], target[1], "calls",
-                                line, proc=method)
-            elif bare is not None:
-                obj_state["bare_calls"].append(
-                    (scope_nid, _read_text(bare, source), line))
-            return
-        for c in node.children:
-            walk_code(c, scope_nid, scope_marker, var_map, obj_state)
+        # Explicit stack: generated demo-data files nest expressions deeper
+        # than the default Python recursion limit.
+        stack = [root_node]
+        while stack:
+            node = stack.pop()
+            t = node.type
+            if t in ("attribute_item", "qualified_enum_value",
+                     "variable_declaration", "parameter"):
+                # Attributes and var/parameter types are handled by their own
+                # passes; qualified enum values are receiver-ambiguous noise.
+                continue
+            line = node.start_point[0] + 1
+            if t == "database_reference":
+                ref = type_ref_of_value(node)
+                if ref:
+                    add_ref(scope_marker, ref[0], ref[1], "references", line,
+                            context="objectref")
+                continue
+            if t in ("record_type", "object_reference_type"):
+                kind = _al_kind_of(node, source)
+                names = _al_names_in(node, source)
+                if kind and names:
+                    add_ref(scope_marker, kind, names[0], "uses", line)
+                continue
+            if t == "call_expression":
+                member = None
+                bare = None
+                for c in node.children:
+                    if c.type == "member_expression":
+                        member = c
+                    elif c.type == "identifier" and bare is None:
+                        bare = c
+                    if c.type == "argument_list":
+                        stack.append(c)
+                if member is not None:
+                    parts = member.children
+                    if (len(parts) >= 2
+                            and parts[0].type in ("identifier", "keyword_identifier")
+                            and parts[-1].type == "identifier"):
+                        recv = _read_text(parts[0], source).casefold()
+                        method = _read_text(parts[-1], source)
+                        target = var_map.get(recv)
+                        if target:
+                            add_ref(scope_marker, target[0], target[1], "calls",
+                                    line, proc=method)
+                elif bare is not None:
+                    obj_state["bare_calls"].append(
+                        (scope_nid, _read_text(bare, source), line))
+                continue
+            stack.extend(reversed(node.children))
 
     def walk_body(body, obj: dict, scope_nid: str, scope_marker: list,
                   var_map: dict, obj_state: dict, at_object_level: bool) -> None:
