@@ -9,7 +9,7 @@ from graphify.extract import (
     extract_groovy, extract_sln, extract_csproj, extract_xaml, extract_razor,
     extract_dm, extract_dmi, extract_dmm, extract_dmf,
     extract_powershell, extract_apex, extract_commonlisp, extract_verilog,
-    extract_powershell_manifest,
+    extract_powershell_manifest, extract_al, resolve_al_references,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -25,6 +25,10 @@ _needs_dm = pytest.mark.skipif(
 _needs_commonlisp = pytest.mark.skipif(
     _ilu.find_spec("tree_sitter_commonlisp") is None,
     reason="tree-sitter-commonlisp not installed (optional [commonlisp] extra)",
+)
+_needs_al = pytest.mark.skipif(
+    _ilu.find_spec("tree_sitter_al") is None,
+    reason="tree-sitter-al not installed (optional [al] extra)",
 )
 
 
@@ -3673,3 +3677,135 @@ def test_markdown_heading_id_is_stable_regardless_of_frontmatter():
     stem = _file_stem(Path(src_file))
     assert _make_id(stem, "Overview") in heading_ids
     assert _make_id(stem, "Details") in heading_ids
+
+
+# ── AL (Microsoft Dynamics 365 Business Central) ─────────────────────────────
+
+def _al_resolved(*paths):
+    """Extract the given .al fixtures and run corpus-wide reference binding."""
+    results = [extract_al(p) for p in paths]
+    nodes = [n for r in results for n in r["nodes"]]
+    edges = [e for r in results for e in r["edges"]]
+    resolve_al_references(results, nodes, edges)
+    return nodes, edges
+
+def _al_edge_labels(nodes, edges, *relations):
+    label = {n["id"]: n["label"] for n in nodes}
+    return {
+        (label.get(e["source"], e["source"]), label.get(e["target"], e["target"]),
+         e["relation"])
+        for e in edges if e["relation"] in relations
+    }
+
+@_needs_al
+def test_al_no_error():
+    r = extract_al(FIXTURES / "sample.al")
+    assert "error" not in r
+
+@_needs_al
+def test_al_finds_objects():
+    labels = _labels(extract_al(FIXTURES / "sample.al"))
+    assert 'table "Freight Shipment"' in labels
+    assert 'page "Freight Shipment List"' in labels
+    assert 'codeunit "Freight Mgt."' in labels
+    assert 'tableextension "Customer Freight Ext"' in labels
+    assert 'permissionset "Freight All"' in labels
+    assert 'interface "Freight Handler"' in labels
+
+@_needs_al
+def test_al_qualifies_procedures_and_triggers():
+    labels = _labels(extract_al(FIXTURES / "sample.al"))
+    assert "Freight Shipment.CheckCarrier()" in labels
+    assert "Freight Shipment.OnInsert()" in labels
+    assert "Freight Mgt.Post()" in labels
+
+@_needs_al
+def test_al_binds_same_object_bare_call():
+    r = extract_al(FIXTURES / "sample.al")
+    assert ("Freight Shipment.OnInsert()", "Freight Shipment.CheckCarrier()") in _calls(r)
+
+@_needs_al
+def test_al_integration_event_marked():
+    r = extract_al(FIXTURES / "sample.al")
+    events = [n for n in r["nodes"] if n.get("al_event")]
+    assert [n["label"] for n in events] == ["Freight Events.OnAfterPostShipment()"]
+
+@_needs_al
+def test_al_extends_external_base_table():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    ext = [e for e in edges if e["relation"] == "extends"]
+    assert len(ext) == 1
+    assert ext[0].get("external") is True
+    label = {n["id"]: n["label"] for n in nodes}
+    assert label[ext[0]["target"]] == 'table "Customer"'
+
+@_needs_al
+def test_al_subscribes_binds_to_publisher_procedure():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    subs = _al_edge_labels(nodes, edges, "subscribes")
+    assert ("Freight Subscribers.HandlePosted()",
+            "Freight Events.OnAfterPostShipment()", "subscribes") in subs
+
+@_needs_al
+def test_al_external_subscription_gets_stub():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    subs = [e for e in edges if e["relation"] == "subscribes" and e.get("external")]
+    assert len(subs) == 1
+    label = {n["id"]: n["label"] for n in nodes}
+    assert label[subs[0]["target"]] == 'codeunit "Sales-Post"'
+    assert subs[0]["context"] == "event OnAfterPostSalesDoc"
+
+@_needs_al
+def test_al_member_call_via_typed_variable():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    calls = _al_edge_labels(nodes, edges, "calls")
+    assert ("Freight Mgt.Post()", "Freight Events.OnAfterPostShipment()",
+            "calls") in calls
+
+@_needs_al
+def test_al_rec_binds_via_sourcetable():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    calls = _al_edge_labels(nodes, edges, "calls")
+    assert ('page "Freight Shipment List"', "Freight Shipment.CheckCarrier()",
+            "calls") in calls
+
+@_needs_al
+def test_al_platform_members_not_emitted():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    labels = {n["label"] for n in nodes}
+    # Get/Modify/Rename are platform record API, not corpus procedures.
+    assert not any(".Get()" in l or ".Modify()" in l or ".Rename()" in l for l in labels)
+
+@_needs_al
+def test_al_sourcetable_and_tablerelation():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    uses = _al_edge_labels(nodes, edges, "uses", "references")
+    assert ('page "Freight Shipment List"', 'table "Freight Shipment"', "uses") in uses
+    assert ('table "Freight Shipment"', 'table "Freight Carrier"', "references") in uses
+
+@_needs_al
+def test_al_permissionset_permits():
+    nodes, edges = _al_resolved(FIXTURES / "sample.al")
+    permits = _al_edge_labels(nodes, edges, "permits")
+    assert ('permissionset "Freight All"', 'table "Freight Shipment"', "permits") in permits
+    assert ('permissionset "Freight All"', 'codeunit "Freight Mgt."', "permits") in permits
+
+@_needs_al
+def test_al_resolution_is_case_insensitive(tmp_path):
+    (tmp_path / "a.al").write_text(
+        'codeunit 50000 "Target Unit"\n{\n    procedure DoIt()\n    begin\n    end;\n}\n')
+    (tmp_path / "b.al").write_text(
+        'codeunit 50001 Caller\n{\n    procedure Run()\n    var\n'
+        '        T: Codeunit "TARGET UNIT";\n    begin\n        T.doit();\n    end;\n}\n')
+    nodes, edges = _al_resolved(tmp_path / "a.al", tmp_path / "b.al")
+    calls = _al_edge_labels(nodes, edges, "calls")
+    assert ("Caller.Run()", "Target Unit.DoIt()", "calls") in calls
+    # No external stub: the mis-cased name still resolved in-corpus.
+    assert not [n for n in nodes if n.get("external")]
+
+@_needs_al
+def test_al_no_dangling_in_file_edges():
+    r = extract_al(FIXTURES / "sample.al")
+    ids = {n["id"] for n in r["nodes"]}
+    for e in r["edges"]:
+        assert e["source"] in ids and e["target"] in ids

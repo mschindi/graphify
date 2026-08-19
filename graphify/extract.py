@@ -33,6 +33,7 @@ from graphify.extractors.base import (  # noqa: F401
 )
 from graphify.extractors.apex import extract_apex  # noqa: F401
 from graphify.extractors.bash import extract_bash  # noqa: F401
+from graphify.extractors.al import extract_al, resolve_al_references  # noqa: F401
 from graphify.extractors.blade import extract_blade  # noqa: F401
 from graphify.extractors.csharp import (
     CsharpNameResolver,
@@ -2084,6 +2085,7 @@ _CASE_INSENSITIVE_EXTS = frozenset({
     ".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".phps",  # PHP fns/classes
     ".sql",                                                          # SQL identifiers
     ".nim", ".nims", ".nimble",                                      # Nim (style-insensitive)
+    ".al",                                                           # AL (Business Central)
 })
 
 
@@ -2130,6 +2132,7 @@ _LANG_FAMILY_BY_EXT: dict[str, str] = {
     ".dart": "dart",
     ".sh": "shell", ".bash": "shell",
     ".ps1": "powershell", ".psm1": "powershell", ".psd1": "powershell",
+    ".al": "al",
 }
 
 
@@ -4967,6 +4970,7 @@ _DISPATCH: dict[str, Any] = {
     ".cshtml": extract_razor,
     ".cls": extract_apex,
     ".trigger": extract_apex,
+    ".al": extract_al,
 }
 
 
@@ -4975,6 +4979,7 @@ _DISPATCH: dict[str, Any] = {
 # rather than falling back like Pascal does. Used by the #1745 warning in
 # extract() to tell the user which extra restores the language.
 _EXTRA_FOR_EXTENSION = {
+    ".al": "al",
     ".sql": "sql",
     ".tf": "terraform",
     ".tfvars": "terraform",
@@ -6124,6 +6129,19 @@ def extract(
             import logging
             logging.getLogger(__name__).warning(
                 "Go type-reference resolution failed, skipping: %s", exc
+            )
+    # Bind AL object references corpus-wide (AL resolves objects by NAME, not
+    # by path or import). Runs before the generic stub rewire so unresolved
+    # targets are already parked on dedicated al_external stubs and cannot be
+    # collapsed onto a same-labelled node from another language.
+    _al_sel = [r for r, p in zip(per_file, paths) if r and p.suffix.lower() == ".al"]
+    if _al_sel:
+        try:
+            resolve_al_references(_al_sel, all_nodes, all_edges)
+        except Exception as exc:
+            import logging
+            logging.getLogger(__name__).warning(
+                "AL reference resolution failed, skipping: %s", exc
             )
     _rewire_unique_stub_nodes(all_nodes, all_edges)
 
