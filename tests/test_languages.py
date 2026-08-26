@@ -1,6 +1,7 @@
 """Tests for language extractors: Java, C, C++, Ruby, C#, Kotlin, Scala, PHP, Swift, Go, Julia, Fortran, JS/TS, .NET project files, XAML."""
 from __future__ import annotations
 from pathlib import Path
+from textwrap import dedent
 import pytest
 from graphify.extract import (
     extract_java, extract_c, extract_cpp, extract_ruby,
@@ -3789,6 +3790,177 @@ def test_al_permissionset_permits():
     permits = _al_edge_labels(nodes, edges, "permits")
     assert ('permissionset "Freight All"', 'table "Freight Shipment"', "permits") in permits
     assert ('permissionset "Freight All"', 'codeunit "Freight Mgt."', "permits") in permits
+
+@_needs_al
+def test_al_permissionset_entries_never_create_objects(tmp_path):
+    """A permission entry grants access, it does not declare an object.
+
+    A real BC permission set enumerates dozens of base-app names; stubbing
+    them would populate the graph with objects the codebase does not contain.
+    """
+    (tmp_path / "own.al").write_text(dedent("""\
+        table 50100 "ACC Job"
+        {
+            fields { field(1; "No."; Code[20]) { } }
+        }
+        """))
+    (tmp_path / "perm.al").write_text(dedent("""\
+        permissionset 50101 "ACC All"
+        {
+            IncludedPermissionSets = "D365 BASIC";
+            Permissions = tabledata "ACC Job" = RIMD,
+                          tabledata Customer = R,
+                          codeunit "Base Mgt." = X,
+                          page "Customer Card" = X;
+        }
+        """))
+    (tmp_path / "ext.al").write_text(dedent("""\
+        permissionsetextension 50102 "ACC Ext" extends "D365 BASIC"
+        {
+            Permissions = tabledata "ACC Job" = RIMD;
+        }
+        """))
+    nodes, edges = _al_resolved(
+        tmp_path / "own.al", tmp_path / "perm.al", tmp_path / "ext.al")
+    labels = {n["label"] for n in nodes}
+    for phantom in ('table "Customer"', 'codeunit "Base Mgt."',
+                    'page "Customer Card"', 'permissionset "D365 BASIC"'):
+        assert phantom not in labels, f"{phantom} was invented from a permission entry"
+    permits = _al_edge_labels(nodes, edges, "permits")
+    assert ('permissionset "ACC All"', 'table "ACC Job"', "permits") in permits
+    assert ('permissionsetextension "ACC Ext"', 'table "ACC Job"', "permits") in permits
+    # Nothing dangles onto a name that has no declaration.
+    ids = {n["id"] for n in nodes}
+    assert all(e["target"] in ids for e in edges)
+
+@_needs_al
+def test_al_preproc_wrapped_object_is_extracted(tmp_path):
+    """A #if-guarded declaration must still enter the graph.
+
+    Microsoft wraps whole objects in #if not CLEANSCHEMA31 / CLEAN28
+    for staged deprecation. Without descent through
+    preproc_conditional_object the object disappears silently — 957
+    such objects were invisible in BCApps before this fix.
+    """
+    (tmp_path / "obj.al").write_text(dedent("""\
+        #if not CLEANSCHEMA31
+        table 50100 "Legacy Table"
+        {
+            fields { field(1; "No."; Code[20]) { } }
+        }
+        #endif
+        """))
+    (tmp_path / "perm.al").write_text(dedent("""\
+        #if not CLEANSCHEMA31
+        permissionset 50101 "Legacy Perms"
+        {
+        #if not CLEAN28
+            Permissions = tabledata "Legacy Table" = R;
+        #endif
+        }
+        #endif
+        """))
+    nodes, edges = _al_resolved(tmp_path / "obj.al", tmp_path / "perm.al")
+    labels = {n["label"] for n in nodes}
+    assert 'table "Legacy Table"' in labels
+    assert 'permissionset "Legacy Perms"' in labels
+    # The nested #if inside the object body must not swallow properties.
+    permits = _al_edge_labels(nodes, edges, "permits")
+    assert ('permissionset "Legacy Perms"', 'table "Legacy Table"',
+            "permits") in permits
+
+@_needs_al
+def test_al_preproc_split_declaration_is_extracted(tmp_path):
+    """When the object HEADER is #if/#else-split across variants."""
+    (tmp_path / "e.al").write_text(dedent("""\
+        #if not CLEAN26
+        enum 8889 "Email Connector" implements "Email Connector v2"
+        #else
+        enum 8889 "Email Connector" implements "Email Connector v4"
+        #endif
+        {
+            Extensible = true;
+        }
+        """))
+    nodes, edges = _al_resolved(tmp_path / "e.al")
+    assert 'enum "Email Connector"' in {n["label"] for n in nodes}
+
+@_needs_al
+def test_al_permissionset_entry_namespace_qualified(tmp_path):
+    """BaseApp writes entries as tabledata <Namespace>."Object" = R.
+
+    The object is the LAST name; binding the namespace root instead
+    silently pointed 243 BCApps entries at a table called "Microsoft".
+    """
+    (tmp_path / "t.al").write_text(dedent("""\
+        namespace Microsoft.Manufacturing.Capacity;
+        table 50100 "Capacity Ledger Entry"
+        {
+            fields { field(1; "No."; Code[20]) { } }
+        }
+        """))
+    (tmp_path / "p.al").write_text(dedent("""\
+        permissionset 50101 "ACC All"
+        {
+            Permissions = tabledata Microsoft.Manufacturing.Capacity."Capacity Ledger Entry" = R;
+        }
+        """))
+    nodes, edges = _al_resolved(tmp_path / "t.al", tmp_path / "p.al")
+    permits = _al_edge_labels(nodes, edges, "permits")
+    assert ('permissionset "ACC All"', 'table "Capacity Ledger Entry"',
+            "permits") in permits
+    assert 'table "Microsoft"' not in {n["label"] for n in nodes}
+
+@_needs_al
+def test_al_included_permissionsets_bind_within_corpus(tmp_path):
+    (tmp_path / "read.al").write_text(dedent("""\
+        permissionset 50100 "ACC Read"
+        {
+            Assignable = false;
+        }
+        """))
+    (tmp_path / "all.al").write_text(dedent("""\
+        permissionset 50101 "ACC All"
+        {
+            IncludedPermissionSets = "ACC Read", "D365 BASIC";
+        }
+        """))
+    # A lone value is a bare identifier, not an option_member_list.
+    (tmp_path / "solo.al").write_text(dedent("""\
+        permissionset 50102 "ACC Solo"
+        {
+            IncludedPermissionSets = "ACC Read";
+        }
+        """))
+    nodes, edges = _al_resolved(
+        tmp_path / "read.al", tmp_path / "all.al", tmp_path / "solo.al")
+    includes = _al_edge_labels(nodes, edges, "includes")
+    assert ('permissionset "ACC All"', 'permissionset "ACC Read"', "includes") in includes
+    assert ('permissionset "ACC Solo"', 'permissionset "ACC Read"', "includes") in includes
+    assert 'permissionset "D365 BASIC"' not in {n["label"] for n in nodes}
+
+@_needs_al
+def test_al_code_references_still_stub_external_objects(tmp_path):
+    """The no-invented-objects rule is scoped to permission sets.
+
+    A Record variable on a base-app table is a real dependency of the code,
+    so its external stub must survive.
+    """
+    (tmp_path / "cu.al").write_text(dedent("""\
+        codeunit 50100 "ACC Mgt."
+        {
+            procedure Run()
+            var
+                Cust: Record Customer;
+            begin
+                Cust.FindFirst();
+            end;
+        }
+        """))
+    nodes, edges = _al_resolved(tmp_path / "cu.al")
+    assert 'table "Customer"' in {n["label"] for n in nodes}
+    assert ('ACC Mgt.Run()', 'table "Customer"', "uses") in _al_edge_labels(
+        nodes, edges, "uses")
 
 @_needs_al
 def test_al_resolution_is_case_insensitive(tmp_path):

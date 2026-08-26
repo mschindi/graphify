@@ -141,7 +141,7 @@ def extract_al(path: Path) -> dict:
 
     def add_ref(src_marker: list, kind: str | None, name: str, relation: str,
                 line: int, context: str | None = None,
-                proc: str | None = None) -> None:
+                proc: str | None = None, local_only: bool = False) -> None:
         if not kind or not name:
             return
         key = (tuple(src_marker), kind, name.casefold(), relation,
@@ -156,6 +156,8 @@ def extract_al(path: Path) -> dict:
             ref["context"] = context
         if proc:
             ref["proc"] = proc
+        if local_only:
+            ref["local_only"] = True
         refs.append(ref)
 
     file_nid = _make_id(str(path))
@@ -217,13 +219,35 @@ def extract_al(path: Path) -> dict:
                             line, context=pname)
                     break
         elif pname == "permissions":
+            # A permission entry is an access grant, not a declaration: it may
+            # only point at an object that exists, never bring one into being.
             for c in value_children:
                 for perm in _iter_type(c, "tabledata_permission"):
                     kind = _al_kind_of(perm, source)
                     names = _al_names_in(perm, source)
                     if kind and names:
-                        add_ref(scope_marker, kind, names[0], "permits",
-                                perm.start_point[0] + 1, context="Permissions")
+                        # BaseApp writes entries namespace-qualified
+                        # (tabledata Microsoft.Manufacturing.Capacity."X" = R);
+                        # the object is the last name, the rest is the path.
+                        add_ref(scope_marker, kind, names[-1], "permits",
+                                perm.start_point[0] + 1, context="Permissions",
+                                local_only=True)
+        elif pname == "includedpermissionsets":
+            # Several values parse as an option_member_list; a lone value is a
+            # bare identifier directly under the property.
+            for c in value_children:
+                members = list(_iter_type(c, "option_member"))
+                for member in members:
+                    names = _al_names_in(member, source)
+                    if names:
+                        add_ref(scope_marker, "permissionset", names[-1],
+                                "includes", member.start_point[0] + 1,
+                                context="IncludedPermissionSets",
+                                local_only=True)
+                if not members and c.type in ("identifier", "quoted_identifier"):
+                    add_ref(scope_marker, "permissionset",
+                            _al_name(_read_text(c, source)), "includes", line,
+                            context="IncludedPermissionSets", local_only=True)
 
     def type_ref_of_value(node) -> tuple[str, str] | None:
         """(kind, name) for an object_reference_value-shaped node."""
@@ -443,11 +467,49 @@ def extract_al(path: Path) -> dict:
 
     # ── top-level declarations ────────────────────────────────────────────
 
-    for decl in root.children:
+    def _iter_top_declarations(node):
+        """Yield object declarations, walking through preproc_conditional.
+
+        Microsoft wraps whole objects in ``#if not CLEANSCHEMA31`` /
+        ``#if not CLEAN28`` guards for staged deprecation; those are
+        transparent to the graph — the object is a real declaration in the
+        codebase and its permissions/references belong in the graph.
+        Verified against BCApps (2026-08-26): 957 objects sat under such
+        guards, and no ``#else`` branch in the entire corpus declares an
+        object of its own, so there is no variant to pick between.
+        """
+        stack = [node]
+        while stack:
+            n = stack.pop()
+            for c in n.children:
+                # preproc_conditional_object wraps object declarations;
+                # preproc_conditional wraps everything else — including nested
+                # #ifs inside a preproc_conditional_object.
+                if c.type in ("preproc_conditional_object",
+                              "preproc_conditional"):
+                    stack.append(c)
+                elif c.type.endswith("_declaration"):
+                    yield c
+                elif c.type == "preproc_split_declaration":
+                    # The object header itself is #if/#else-split into several
+                    # variants (same kind and name, different implements
+                    # clauses); the body follows unchanged. Treat it like a
+                    # normal declaration — walk_body reads the first header's
+                    # implements clause and ignores the alternates.
+                    yield c
+
+    for decl in _iter_top_declarations(root):
         t = decl.type
-        if not t.endswith("_declaration"):
-            continue
-        kind = t[: -len("_declaration")]
+        if t == "preproc_split_declaration":
+            # Kind lives in the first `<kind>_keyword` child of the split
+            # header (the alternates repeat the same keyword).
+            kw = next((c for c in decl.children
+                       if c.type.endswith("_keyword")), None)
+            if kw is None:
+                continue
+            kind = kw.type[: -len("_keyword")]
+        else:
+            kind = t[: -len("_declaration")]
         if kind not in _AL_OBJECT_KINDS:
             continue
         names = _al_names_in(decl, source)
@@ -471,7 +533,8 @@ def extract_al(path: Path) -> dict:
                 base_kind = _AL_EXTENDS_BASE.get(kind)
                 if base_kind:
                     add_ref(obj_marker, base_kind,
-                            _al_name(_read_text(c, source)), "extends", line)
+                            _al_name(_read_text(c, source)), "extends", line,
+                            local_only=kind == "permissionsetextension")
                 saw_extends = False
             elif c.type == "implements_clause":
                 for iface in _al_names_in(c, source):
@@ -518,6 +581,13 @@ def resolve_al_references(al_results: list[dict], all_nodes: list[dict],
     matters. Member calls to external objects are dropped: the platform API
     surface (Get/Insert/SetRange/...) would only produce noise, and the
     variable's ``uses`` edge already records the dependency.
+
+    Refs flagged ``local_only`` are dropped instead of stubbed. Permission
+    sets are the case: their entries (Permissions, IncludedPermissionSets,
+    and the permissionsetextension ``extends`` target) grant access to
+    objects, they do not declare them, and a real set enumerates dozens of
+    base-app names. Stubbing those would populate the graph with objects the
+    codebase does not contain.
     """
     obj_ids: dict[tuple[str, str], str] = {}
     proc_ids: dict[tuple[str, str, str], str] = {}
@@ -559,7 +629,7 @@ def resolve_al_references(al_results: list[dict], all_nodes: list[dict],
                     elif relation == "calls":
                         continue  # platform member (Get/SetRange/...) — noise
             else:
-                if relation == "calls":
+                if relation == "calls" or ref.get("local_only"):
                     continue
                 tgt = stub_ids.get((kind, name_cf))
                 if not tgt:
